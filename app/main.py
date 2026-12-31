@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import io
+import unicodedata
 import uuid
 from calendar import monthrange
 from datetime import date, datetime, timezone
@@ -92,6 +93,11 @@ class ProfileIn(BaseModel):
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def fold_text(value: str | None) -> str:
+    normalized = unicodedata.normalize("NFD", value or "")
+    return "".join(ch for ch in normalized if unicodedata.category(ch) != "Mn").lower()
 
 
 def parse_iso_date(value: str) -> date:
@@ -213,6 +219,67 @@ def expense_query() -> str:
         FROM expenses e
         LEFT JOIN categories c ON c.id = e.category_id
     """
+
+
+SORT_SQL = {
+    "date_desc": "e.date DESC, e.id DESC",
+    "date_asc": "e.date ASC, e.id ASC",
+    "amount_desc": "e.amount DESC, e.id DESC",
+    "amount_asc": "e.amount ASC, e.id ASC",
+    "name_asc": "e.description COLLATE NOCASE ASC, e.id DESC",
+}
+
+
+def expense_filters(
+    profile_id: int,
+    month: str | None = None,
+    category_id: int | None = None,
+    payment_method: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    min_amount: float | None = None,
+    max_amount: float | None = None,
+) -> tuple[str, list[Any]]:
+    clauses = ["e.profile_id = ?"]
+    params: list[Any] = [profile_id]
+    if start or end:
+        if start:
+            clauses.append("e.date >= ?")
+            params.append(parse_iso_date(start).isoformat())
+        if end:
+            clauses.append("e.date <= ?")
+            params.append(parse_iso_date(end).isoformat())
+    elif month:
+        m_start, m_end = month_bounds(month)
+        clauses.append("e.date BETWEEN ? AND ?")
+        params.extend([m_start, m_end])
+    if category_id:
+        clauses.append("e.category_id = ?")
+        params.append(category_id)
+    if payment_method:
+        clauses.append("e.payment_method = ?")
+        params.append(payment_method)
+    if min_amount is not None:
+        clauses.append("e.amount >= ?")
+        params.append(min_amount)
+    if max_amount is not None:
+        clauses.append("e.amount <= ?")
+        params.append(max_amount)
+    return " AND ".join(clauses), params
+
+
+def matches_query(row: dict[str, Any] | Any, q: str | None) -> bool:
+    if not q or not q.strip():
+        return True
+    needle = fold_text(q)
+    haystack = " ".join(
+        [
+            str(row["description"] or ""),
+            str(row["notes"] or ""),
+            str(row["category_name"] or ""),
+        ]
+    )
+    return needle in fold_text(haystack)
 
 
 def serialize_expense(row) -> dict[str, Any]:
@@ -609,38 +676,21 @@ def list_expenses(
     q: str | None = None,
     start: str | None = None,
     end: str | None = None,
+    min_amount: float | None = None,
+    max_amount: float | None = None,
+    sort: str = "date_desc",
 ) -> dict:
     profile_id = require_profile(request)
-    clauses = ["e.profile_id = ?"]
-    params: list[Any] = [profile_id]
-    if month:
-        m_start, m_end = month_bounds(month)
-        clauses.append("e.date BETWEEN ? AND ?")
-        params.extend([m_start, m_end])
-    if start:
-        clauses.append("e.date >= ?")
-        params.append(parse_iso_date(start).isoformat())
-    if end:
-        clauses.append("e.date <= ?")
-        params.append(parse_iso_date(end).isoformat())
-    if category_id:
-        clauses.append("e.category_id = ?")
-        params.append(category_id)
-    if payment_method:
-        clauses.append("e.payment_method = ?")
-        params.append(payment_method)
-    if q:
-        clauses.append("(e.description LIKE ? OR e.notes LIKE ?)")
-        like = f"%{q.strip()}%"
-        params.extend([like, like])
-
-    where = " AND ".join(clauses)
+    where, params = expense_filters(
+        profile_id, month, category_id, payment_method, start, end, min_amount, max_amount
+    )
+    order = SORT_SQL.get(sort, SORT_SQL["date_desc"])
     with get_db() as conn:
         rows = conn.execute(
-            expense_query() + f" WHERE {where} ORDER BY e.date DESC, e.id DESC",
+            expense_query() + f" WHERE {where} ORDER BY {order}",
             params,
         ).fetchall()
-        items = [serialize_expense(row) for row in rows]
+        items = [serialize_expense(row) for row in rows if matches_query(row, q)]
         total = sum(float(item["amount"]) for item in items)
         return {"items": items, "total": total, "count": len(items)}
 
@@ -1082,20 +1132,29 @@ def update_settings(payload: SettingsIn, request: Request) -> dict:
 
 
 @app.get("/api/export.csv")
-def export_csv(request: Request, month: str | None = None):
+def export_csv(
+    request: Request,
+    month: str | None = None,
+    category_id: int | None = None,
+    payment_method: str | None = None,
+    q: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    min_amount: float | None = None,
+    max_amount: float | None = None,
+    sort: str = "date_asc",
+):
     profile_id = require_profile(request)
-    clauses = ["e.profile_id = ?"]
-    params: list[Any] = [profile_id]
-    if month:
-        start, end = month_bounds(month)
-        clauses.append("e.date BETWEEN ? AND ?")
-        params.extend([start, end])
+    where, params = expense_filters(
+        profile_id, month, category_id, payment_method, start, end, min_amount, max_amount
+    )
+    order = SORT_SQL.get(sort, SORT_SQL["date_asc"])
     with get_db() as conn:
         profile = conn.execute("SELECT name FROM profiles WHERE id = ?", (profile_id,)).fetchone()
-        rows = conn.execute(
-            expense_query() + f" WHERE {' AND '.join(clauses)} ORDER BY e.date, e.id",
+        rows = [row for row in conn.execute(
+            expense_query() + f" WHERE {where} ORDER BY {order}",
             params,
-        ).fetchall()
+        ).fetchall() if matches_query(row, q)]
 
     buffer = io.StringIO()
     writer = csv.writer(buffer)

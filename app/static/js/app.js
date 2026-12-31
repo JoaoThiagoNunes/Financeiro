@@ -3,6 +3,22 @@ const state = {
   month: null,
   page: "dashboard",
   editing: null,
+  historyFilters: {
+    q: "",
+    category_id: "",
+    payment_method: "",
+    start: "",
+    end: "",
+    min_amount: "",
+    max_amount: "",
+    sort: "date_desc",
+    all_period: false,
+  },
+  listQuery: {
+    categorias: "",
+    orcamentos: "",
+    recorrentes: "",
+  },
 };
 
 const titles = {
@@ -20,6 +36,10 @@ const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
 function money(value) {
   return (Number(value) || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+}
+
+function fold(value) {
+  return String(value || "").normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
 }
 
 function brDate(iso) {
@@ -245,7 +265,7 @@ async function render() {
 
 function categoryOptions(selected) {
   return (state.meta.categories || [])
-    .map((c) => `<option value="${c.id}" ${Number(selected) === c.id ? "selected" : ""}>${c.icon} ${c.name}</option>`)
+    .map((c) => `<option value="${c.id}" ${Number(selected) === c.id ? "selected" : ""}>${escapeHtml(c.icon)} ${escapeHtml(c.name)}</option>`)
     .join("");
 }
 
@@ -261,7 +281,7 @@ function expenseForm(expense = {}) {
     <form class="form" id="expense-form">
       <div class="field">
         <label>Descrição</label>
-        <input name="description" required placeholder="Ex.: iFood, Uber, farmácia, aluguel" value="${expense.description || ""}" />
+        <input name="description" required placeholder="Ex.: iFood, Uber, farmácia, aluguel" value="${escapeHtml(expense.description || "")}" />
       </div>
       <div class="hint-box" id="suggest-box">A categoria será sugerida automaticamente enquanto você digita.</div>
       <div class="form-row">
@@ -274,7 +294,7 @@ function expenseForm(expense = {}) {
       </div>
       <div class="form-row">
         <div class="field"><label>Parcelas no crédito</label><input type="number" min="1" max="48" name="installments" value="${expense.installment_total || 1}" ${expense.id ? "disabled" : ""} /></div>
-        <div class="field"><label>Observações</label><input name="notes" value="${expense.notes || ""}" /></div>
+        <div class="field"><label>Observações</label><input name="notes" value="${escapeHtml(expense.notes || "")}" /></div>
       </div>
       <div style="display:flex;gap:8px">
         <button class="btn primary" type="submit">${expense.id ? "Salvar alterações" : "Lançar despesa"}</button>
@@ -400,17 +420,17 @@ async function renderDashboard(view) {
 function expenseTable(items, actions) {
   if (!items.length) return `<div class="empty">Nenhuma despesa encontrada.</div>`;
   return `
-    <div class="table-wrap">
+    <div class="table-wrap${actions ? " wide" : ""}">
       <table>
-        <thead><tr><th>Data</th><th>Descrição</th><th>Categoria</th><th>Valor</th>${actions ? "<th></th>" : ""}</tr></thead>
+        <thead><tr><th class="nowrap">Data</th><th>Descrição</th><th>Categoria</th><th class="nowrap">Valor</th>${actions ? "<th></th>" : ""}</tr></thead>
         <tbody>
           ${items.map((e) => `
             <tr>
-              <td>${brDate(e.date)}</td>
-              <td>${escapeHtml(e.description)}<div class="muted">${e.payment_method}${e.auto_categorized ? " · auto" : ""}</div></td>
-              <td><span class="pill">${e.category_icon || "📦"} ${e.category_name || "Sem categoria"}</span></td>
-              <td>${money(e.amount)}</td>
-              ${actions ? `<td>
+              <td class="nowrap">${brDate(e.date)}</td>
+              <td class="desc">${escapeHtml(e.description)}<div class="muted">${escapeHtml(e.payment_method)}${e.auto_categorized ? " · auto" : ""}</div></td>
+              <td><span class="pill">${escapeHtml(e.category_icon || "📦")} ${escapeHtml(e.category_name || "Sem categoria")}</span></td>
+              <td class="nowrap">${money(e.amount)}</td>
+              ${actions ? `<td class="row-actions">
                 <button class="btn ghost" data-edit="${e.id}">Editar</button>
                 <button class="btn danger" data-del="${e.id}" data-group="${e.installment_group || ""}">Excluir</button>
               </td>` : ""}
@@ -427,34 +447,115 @@ function renderLaunch(view) {
   bindExpenseForm(view);
 }
 
+function historyParams() {
+  const f = state.historyFilters;
+  const params = new URLSearchParams();
+  if (f.all_period) {
+    if (f.start) params.set("start", f.start);
+    if (f.end) params.set("end", f.end);
+  } else if (f.start || f.end) {
+    if (f.start) params.set("start", f.start);
+    if (f.end) params.set("end", f.end);
+  } else {
+    params.set("month", state.month);
+  }
+  if (f.q.trim()) params.set("q", f.q.trim());
+  if (f.category_id) params.set("category_id", f.category_id);
+  if (f.payment_method) params.set("payment_method", f.payment_method);
+  const minAmount = parseAmount(f.min_amount);
+  const maxAmount = parseAmount(f.max_amount);
+  if (f.min_amount !== "" && Number.isFinite(minAmount)) params.set("min_amount", String(minAmount));
+  if (f.max_amount !== "" && Number.isFinite(maxAmount)) params.set("max_amount", String(maxAmount));
+  params.set("sort", f.sort || "date_desc");
+  return params;
+}
+
+function readHistoryFilters() {
+  state.historyFilters = {
+    q: $("#q")?.value || "",
+    category_id: $("#filter-cat")?.value || "",
+    payment_method: $("#filter-pay")?.value || "",
+    start: $("#filter-start")?.value || "",
+    end: $("#filter-end")?.value || "",
+    min_amount: $("#filter-min")?.value || "",
+    max_amount: $("#filter-max")?.value || "",
+    sort: $("#filter-sort")?.value || "date_desc",
+    all_period: Boolean($("#filter-all")?.checked),
+  };
+}
+
 async function renderHistory(view) {
+  const f = state.historyFilters;
   view.innerHTML = `
     <article class="card">
       <div class="filters">
-        <input id="q" placeholder="Buscar descrição" />
-        <select id="filter-cat"><option value="">Todas as categorias</option>${categoryOptions()}</select>
-        <select id="filter-pay"><option value="">Todos os pagamentos</option>${paymentOptions()}</select>
+        <div class="field search-span">
+          <label>Pesquisar</label>
+          <input id="q" placeholder="Descrição, observação ou categoria" value="${escapeHtml(f.q)}" />
+        </div>
+        <div class="field"><label>Categoria</label><select id="filter-cat"><option value="">Todas</option>${categoryOptions(f.category_id)}</select></div>
+        <div class="field"><label>Pagamento</label><select id="filter-pay"><option value="">Todos</option>${paymentOptions(f.payment_method)}</select></div>
+        <div class="field"><label>De</label><input type="date" id="filter-start" value="${f.start}" /></div>
+        <div class="field"><label>Até</label><input type="date" id="filter-end" value="${f.end}" /></div>
+        <div class="field"><label>Valor mínimo</label><input id="filter-min" placeholder="0,00" value="${escapeHtml(f.min_amount)}" /></div>
+        <div class="field"><label>Valor máximo</label><input id="filter-max" placeholder="0,00" value="${escapeHtml(f.max_amount)}" /></div>
+        <div class="field">
+          <label>Ordenar</label>
+          <select id="filter-sort">
+            <option value="date_desc" ${f.sort === "date_desc" ? "selected" : ""}>Mais recentes</option>
+            <option value="date_asc" ${f.sort === "date_asc" ? "selected" : ""}>Mais antigos</option>
+            <option value="amount_desc" ${f.sort === "amount_desc" ? "selected" : ""}>Maior valor</option>
+            <option value="amount_asc" ${f.sort === "amount_asc" ? "selected" : ""}>Menor valor</option>
+            <option value="name_asc" ${f.sort === "name_asc" ? "selected" : ""}>Descrição A-Z</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Período</label>
+          <label class="muted" style="display:flex;gap:8px;align-items:center;min-height:42px">
+            <input type="checkbox" id="filter-all" ${f.all_period ? "checked" : ""} />
+            Todo o histórico
+          </label>
+        </div>
+      </div>
+      <div class="filters-actions" style="margin-bottom:14px">
+        <button class="btn" id="apply-filters" type="button">Aplicar filtros</button>
+        <button class="btn" id="clear-filters" type="button">Limpar filtros</button>
         <button class="btn" id="export-btn" type="button">Exportar CSV</button>
       </div>
+      <div class="filters-summary">
+        <p class="muted" id="history-total"></p>
+      </div>
       <div id="history-table"></div>
-      <p class="muted" id="history-total"></p>
     </article>
   `;
   const load = async () => {
-    const params = new URLSearchParams({ month: state.month });
-    if ($("#q").value.trim()) params.set("q", $("#q").value.trim());
-    if ($("#filter-cat").value) params.set("category_id", $("#filter-cat").value);
-    if ($("#filter-pay").value) params.set("payment_method", $("#filter-pay").value);
-    const data = await api(`/api/expenses?${params}`);
+    readHistoryFilters();
+    const data = await api(`/api/expenses?${historyParams()}`);
     $("#history-table").innerHTML = expenseTable(data.items, true);
     $("#history-total").textContent = `${data.count} lançamentos · ${money(data.total)}`;
     $$("[data-edit]").forEach((btn) => btn.onclick = () => openEdit(Number(btn.dataset.edit), data.items));
     $$("[data-del]").forEach((btn) => btn.onclick = () => removeExpense(Number(btn.dataset.del), btn.dataset.group));
   };
-  $("#q").oninput = () => load().catch((e) => toast(e.message));
-  $("#filter-cat").onchange = () => load().catch((e) => toast(e.message));
-  $("#filter-pay").onchange = () => load().catch((e) => toast(e.message));
-  $("#export-btn").onclick = () => { window.location.href = `/api/export.csv?month=${state.month}`; };
+  let timer = null;
+  const reload = () => load().catch((e) => toast(e.message));
+  $("#q").oninput = () => { clearTimeout(timer); timer = setTimeout(reload, 200); };
+  ["filter-cat", "filter-pay", "filter-start", "filter-end", "filter-sort", "filter-all"].forEach((id) => {
+    $(`#${id}`).onchange = reload;
+  });
+  $("#filter-min").oninput = () => { clearTimeout(timer); timer = setTimeout(reload, 250); };
+  $("#filter-max").oninput = () => { clearTimeout(timer); timer = setTimeout(reload, 250); };
+  $("#apply-filters").onclick = reload;
+  $("#clear-filters").onclick = () => {
+    state.historyFilters = {
+      q: "", category_id: "", payment_method: "", start: "", end: "",
+      min_amount: "", max_amount: "", sort: "date_desc", all_period: false,
+    };
+    renderHistory(view).catch((e) => toast(e.message));
+  };
+  $("#export-btn").onclick = () => {
+    readHistoryFilters();
+    window.location.href = `/api/export.csv?${historyParams()}`;
+  };
   await load();
 }
 
@@ -481,6 +582,12 @@ async function renderCategories(view) {
   state.meta.categories = categories;
   view.innerHTML = `
     <article class="card" style="margin-bottom:16px">
+      <div class="field search-span">
+        <label>Pesquisar categorias</label>
+        <input id="list-q" placeholder="Nome ou palavra-chave" value="${escapeHtml(state.listQuery.categorias)}" />
+      </div>
+    </article>
+    <article class="card" style="margin-bottom:16px">
       <h2>Nova categoria</h2>
       <form class="form" id="cat-form">
         <div class="form-row">
@@ -498,17 +605,17 @@ async function renderCategories(view) {
       ${categories.map((c) => {
         const catRules = rules.filter((r) => r.category_id === c.id).slice(0, 12);
         return `
-          <article class="card cat-card">
-            <strong>${c.icon} ${c.name}</strong>
+          <article class="card cat-card" data-search="${escapeHtml(`${c.name} ${rules.filter((r) => r.category_id === c.id).map((r) => r.keyword).join(" ")}`)}">
+            <strong>${escapeHtml(c.icon)} ${escapeHtml(c.name)}</strong>
             <span class="muted">Orçamento: ${c.monthly_budget ? money(c.monthly_budget) : "livre"}</span>
             <div class="rules">
               ${catRules.map((r) => `<span class="rule">${escapeHtml(r.keyword)} <button data-rule="${r.id}" title="Remover">×</button></span>`).join("") || "<span class='muted'>Sem regras</span>"}
             </div>
-            <form class="rule-form" data-cat="${c.id}" style="display:flex;gap:6px">
-              <input name="keyword" placeholder="Nova palavra-chave" style="flex:1;border:1px solid var(--line);border-radius:10px;padding:8px" />
+            <form class="rule-form inline-form" data-cat="${c.id}">
+              <input name="keyword" placeholder="Nova palavra-chave" />
               <button class="btn" type="submit">+</button>
             </form>
-            <div style="display:flex;gap:6px">
+            <div class="row-actions">
               <button class="btn ghost" data-edit-cat="${c.id}">Editar</button>
               ${c.name === "Outros" ? "" : `<button class="btn danger" data-del-cat="${c.id}">Excluir</button>`}
             </div>
@@ -517,6 +624,15 @@ async function renderCategories(view) {
       }).join("")}
     </div>
   `;
+  const applyCatSearch = () => {
+    const query = fold($("#list-q").value).trim();
+    state.listQuery.categorias = $("#list-q").value;
+    $$(".cat-card").forEach((card) => {
+      card.classList.toggle("hidden", Boolean(query) && !fold(card.dataset.search).includes(query));
+    });
+  };
+  $("#list-q").oninput = applyCatSearch;
+  applyCatSearch();
   $("#cat-form").onsubmit = async (ev) => {
     ev.preventDefault();
     const fd = new FormData(ev.target);
@@ -600,6 +716,12 @@ async function renderBudgets(view) {
   const cats = state.meta.categories;
   view.innerHTML = `
     <article class="card" style="margin-bottom:16px">
+      <div class="field">
+        <label>Pesquisar orçamentos</label>
+        <input id="list-q" placeholder="Nome da categoria" value="${escapeHtml(state.listQuery.orcamentos)}" />
+      </div>
+    </article>
+    <article class="card" style="margin-bottom:16px">
       <h2>Orçamento de ${escapeHtml(state.meta.profile.name)} em ${monthLabel(state.month)}</h2>
       <p>Gasto atual: <strong>${money(data.total)}</strong> ${data.monthly_budget ? "de " + money(data.monthly_budget) : ""}</p>
       <form id="budget-geral" class="form">
@@ -613,12 +735,12 @@ async function renderBudgets(view) {
         const budget = Number(c.monthly_budget) || 0;
         const pct = budget ? Math.min(100, Math.round((spent / budget) * 100)) : 0;
         return `
-          <article class="card">
-            <strong>${c.icon} ${c.name}</strong>
+          <article class="card" data-search="${escapeHtml(c.name)}">
+            <strong>${escapeHtml(c.icon)} ${escapeHtml(c.name)}</strong>
             <p class="muted">${money(spent)} ${budget ? "de " + money(budget) : "sem teto"}</p>
             <div class="progress"><span style="width:${pct}%;background:${c.color}"></span></div>
-            <form class="cat-budget" data-id="${c.id}" style="display:flex;gap:6px;margin-top:10px">
-              <input name="monthly_budget" value="${budget || ""}" placeholder="Teto" style="flex:1;border:1px solid var(--line);border-radius:10px;padding:8px" />
+            <form class="cat-budget inline-form" data-id="${c.id}" style="margin-top:10px">
+              <input name="monthly_budget" value="${budget || ""}" placeholder="Teto" />
               <button class="btn" type="submit">Salvar</button>
             </form>
           </article>
@@ -626,6 +748,15 @@ async function renderBudgets(view) {
       }).join("")}
     </div>
   `;
+  const applyBudgetSearch = () => {
+    const query = fold($("#list-q").value).trim();
+    state.listQuery.orcamentos = $("#list-q").value;
+    $$(".cat-grid .card").forEach((card) => {
+      card.classList.toggle("hidden", Boolean(query) && !fold(card.dataset.search).includes(query));
+    });
+  };
+  $("#list-q").oninput = applyBudgetSearch;
+  applyBudgetSearch();
   $("#budget-geral").onsubmit = async (ev) => {
     ev.preventDefault();
     const monthly_budget = parseAmount(ev.target.monthly_budget.value);
@@ -674,17 +805,21 @@ async function renderRecurring(view) {
     </article>
     <article class="card">
       <h2>Contas cadastradas</h2>
+      <div class="field" style="margin-bottom:12px">
+        <label>Pesquisar recorrentes</label>
+        <input id="list-q" placeholder="Descrição, categoria ou pagamento" value="${escapeHtml(state.listQuery.recorrentes)}" />
+      </div>
       ${items.length ? `
-        <div class="table-wrap"><table>
+        <div class="table-wrap wide"><table>
           <thead><tr><th>Descrição</th><th>Dia</th><th>Categoria</th><th>Valor</th><th></th></tr></thead>
           <tbody>
             ${items.map((r) => `
-              <tr>
-                <td>${escapeHtml(r.description)}<div class="muted">${r.active ? "Ativa" : "Pausada"} · ${r.payment_method}</div></td>
-                <td>${r.day_of_month}</td>
-                <td>${r.category_icon || ""} ${r.category_name || "—"}</td>
-                <td>${money(r.amount)}</td>
-                <td>
+              <tr data-search="${escapeHtml(`${r.description} ${r.category_name || ""} ${r.payment_method}`)}">
+                <td>${escapeHtml(r.description)}<div class="muted">${r.active ? "Ativa" : "Pausada"} · ${escapeHtml(r.payment_method)}</div></td>
+                <td class="nowrap">${r.day_of_month}</td>
+                <td class="nowrap">${escapeHtml(r.category_icon || "")} ${escapeHtml(r.category_name || "—")}</td>
+                <td class="nowrap">${money(r.amount)}</td>
+                <td class="row-actions">
                   <button class="btn ghost" data-toggle="${r.id}" data-active="${r.active}">${r.active ? "Pausar" : "Ativar"}</button>
                   <button class="btn danger" data-del-rec="${r.id}">Excluir</button>
                 </td>
@@ -695,6 +830,17 @@ async function renderRecurring(view) {
       ` : `<div class="empty">Nenhuma conta recorrente ainda.</div>`}
     </article>
   `;
+  const applyRecSearch = () => {
+    const query = fold($("#list-q")?.value).trim();
+    state.listQuery.recorrentes = $("#list-q")?.value || "";
+    $$("tbody tr[data-search]").forEach((row) => {
+      row.classList.toggle("hidden", Boolean(query) && !fold(row.dataset.search).includes(query));
+    });
+  };
+  if ($("#list-q")) {
+    $("#list-q").oninput = applyRecSearch;
+    applyRecSearch();
+  }
   $("#rec-form").onsubmit = async (ev) => {
     ev.preventDefault();
     const fd = new FormData(ev.target);
