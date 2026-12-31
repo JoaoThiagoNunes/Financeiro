@@ -1,0 +1,19 @@
+services:
+  financeiro:
+    build: .
+    container_name: financeiro
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    environment:
+      DATA_DIR: /data
+      SECRET_KEY: ${SECRET_KEY:-troque-esta-chave-por-uma-string-longa-e-aleatoria}
+      APP_PORT: "8080"
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

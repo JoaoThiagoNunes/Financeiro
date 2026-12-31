@@ -1,0 +1,19 @@
+[Unit]
+Description=Financeiro auto deploy watcher
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/financeiro
+Environment=HOME=/root
+Environment=APP_DIR=/opt/financeiro
+Environment=GIT_BRANCH=main
+Environment=POLL_SECONDS=30
+ExecStart=/opt/financeiro/scripts/watch-deploy.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

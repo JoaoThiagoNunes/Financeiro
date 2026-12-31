@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Financeiro</title>
+  <link rel="stylesheet" href="/static/css/app.css" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%231f6f64'/><text x='32' y='42' text-anchor='middle' font-size='32' fill='white'>R</text></svg>" />
+</head>
+<body>
+  <div id="gate" class="gate hidden"></div>
+
+  <div id="app" class="app hidden">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-mark">R$</div>
+        <div>
+          <strong>Financeiro</strong>
+          <span id="brand-name">Minhas finanças</span>
+        </div>
+      </div>
+      <nav class="nav" id="nav">
+        <a href="#/dashboard" data-page="dashboard">Dashboard</a>
+        <a href="#/lancar" data-page="lancar">Lançar despesa</a>
+        <a href="#/historico" data-page="historico">Histórico</a>
+        <a href="#/categorias" data-page="categorias">Categorias</a>
+        <a href="#/orcamentos" data-page="orcamentos">Orçamentos</a>
+        <a href="#/recorrentes" data-page="recorrentes">Recorrentes</a>
+        <a href="#/config" data-page="config">Configurações</a>
+      </nav>
+      <button class="logout" id="logout-btn" type="button">Sair</button>
+    </aside>
+
+    <div class="shell">
+      <header class="topbar">
+        <button class="icon-btn menu-btn" id="menu-btn" type="button" aria-label="Abrir menu">☰</button>
+        <div>
+          <h1 id="page-title">Dashboard</h1>
+          <p id="page-subtitle">Visão geral dos seus gastos</p>
+        </div>
+        <div class="topbar-actions">
+          <label class="month-picker">
+            Mês
+            <input type="month" id="month-input" />
+          </label>
+          <a class="btn primary" href="#/lancar">Nova despesa</a>
+        </div>
+      </header>
+      <main id="view" class="view"></main>
+    </div>
+  </div>
+
+  <div id="modal" class="modal hidden"></div>
+  <div id="toasts" class="toasts"></div>
+  <script src="/static/js/app.js"></script>
+</body>
+</html>
