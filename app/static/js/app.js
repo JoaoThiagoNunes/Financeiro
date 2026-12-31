@@ -12,7 +12,7 @@ const titles = {
   categorias: ["Categorias", "Ajuste nomes, cores e as regras de classificação automática"],
   orcamentos: ["Orçamentos", "Defina tetos mensais e acompanhe o consumo"],
   recorrentes: ["Recorrentes", "Contas fixas lançadas automaticamente todo mês"],
-  config: ["Configurações", "Nome, senha, backup e orçamento geral"],
+  config: ["Configurações", "Nome, senha, backup e orçamento do perfil ativo"],
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -107,9 +107,70 @@ async function boot() {
   showApp();
   state.meta = await api("/api/meta");
   state.month = state.month || state.meta.current_month;
-  $("#brand-name").textContent = state.meta.display_name;
+  renderProfileTabs();
+  $("#brand-name").textContent = `${state.meta.display_name} · ${state.meta.profile.name}`;
   $("#month-input").value = state.month;
   await render();
+}
+
+function renderProfileTabs() {
+  const profiles = state.meta?.profiles || [];
+  const activeId = state.meta?.profile?.id;
+  const html = `
+    ${profiles.map((p) => `<button type="button" data-profile="${p.id}" class="${p.id === activeId ? "active" : ""}">${escapeHtml(p.name)}</button>`).join("")}
+    <button type="button" data-new-profile="1">+ Perfil</button>
+  `;
+  const tabs = $("#profile-tabs");
+  if (tabs) {
+    tabs.innerHTML = html;
+    bindProfileTabs(tabs);
+  }
+}
+
+function bindProfileTabs(root) {
+  $$("[data-profile]", root).forEach((btn) => {
+    btn.onclick = async () => {
+      const id = Number(btn.dataset.profile);
+      if (id === state.meta.profile.id) return;
+      await api(`/api/profiles/${id}/activate`, { method: "POST" });
+      state.meta = await api("/api/meta");
+      renderProfileTabs();
+      $("#brand-name").textContent = `${state.meta.display_name} · ${state.meta.profile.name}`;
+      await render();
+    };
+  });
+  const add = $("[data-new-profile]", root);
+  if (add) add.onclick = openCreateProfile;
+}
+
+function openCreateProfile() {
+  openModal(`
+    <h3>Novo perfil</h3>
+    <p class="muted">Os lançamentos, categorias e orçamentos ficam separados por perfil.</p>
+    <form class="form" id="profile-form">
+      <div class="field"><label>Nome</label><input name="name" required placeholder="Ex.: Empresa 2, Casa" /></div>
+      <div class="modal-actions">
+        <button class="btn ghost" type="button" id="close-modal">Cancelar</button>
+        <button class="btn primary" type="submit">Criar</button>
+      </div>
+    </form>
+  `);
+  $("#close-modal").onclick = closeModal;
+  $("#profile-form").onsubmit = async (ev) => {
+    ev.preventDefault();
+    const name = new FormData(ev.target).get("name");
+    try {
+      await api("/api/profiles", { method: "POST", body: { name } });
+      closeModal();
+      state.meta = await api("/api/meta");
+      renderProfileTabs();
+      $("#brand-name").textContent = `${state.meta.display_name} · ${state.meta.profile.name}`;
+      toast("Perfil criado.");
+      await render();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
 }
 
 function renderSetup() {
@@ -362,7 +423,7 @@ function expenseTable(items, actions) {
 }
 
 function renderLaunch(view) {
-  view.innerHTML = `<article class="card">${expenseForm()}</article>`;
+  view.innerHTML = `<article class="card"><p class="muted">Lançando em <strong>${escapeHtml(state.meta.profile.name)}</strong></p>${expenseForm()}</article>`;
   bindExpenseForm(view);
 }
 
@@ -539,7 +600,7 @@ async function renderBudgets(view) {
   const cats = state.meta.categories;
   view.innerHTML = `
     <article class="card" style="margin-bottom:16px">
-      <h2>Orçamento geral de ${monthLabel(state.month)}</h2>
+      <h2>Orçamento de ${escapeHtml(state.meta.profile.name)} em ${monthLabel(state.month)}</h2>
       <p>Gasto atual: <strong>${money(data.total)}</strong> ${data.monthly_budget ? "de " + money(data.monthly_budget) : ""}</p>
       <form id="budget-geral" class="form">
         <div class="field"><label>Teto mensal geral</label><input name="monthly_budget" value="${state.meta.monthly_budget || ""}" /></div>
@@ -715,7 +776,7 @@ function renderConfig(view) {
       },
     });
     state.meta = await api("/api/meta");
-    $("#brand-name").textContent = state.meta.display_name;
+    $("#brand-name").textContent = `${state.meta.display_name} · ${state.meta.profile.name}`;
     toast("Configurações salvas.");
   };
   $("#pwd-form").onsubmit = async (ev) => {

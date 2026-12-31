@@ -299,8 +299,17 @@ RULES: list[tuple[str, str, int]] = [
 ]
 
 
-def seed_if_empty(conn) -> None:
-    count = conn.execute("SELECT COUNT(*) AS n FROM categories").fetchone()["n"]
+DEFAULT_PROFILES = [
+    {"name": "Pessoal", "kind": "personal", "is_default": 1},
+    {"name": "Empresa", "kind": "company", "is_default": 1},
+]
+
+
+def seed_profile(conn, profile_id: int) -> None:
+    count = conn.execute(
+        "SELECT COUNT(*) AS n FROM categories WHERE profile_id = ?",
+        (profile_id,),
+    ).fetchone()["n"]
     if count:
         return
 
@@ -308,10 +317,10 @@ def seed_if_empty(conn) -> None:
     for cat in CATEGORIES:
         cur = conn.execute(
             """
-            INSERT INTO categories (name, color, icon, monthly_budget, is_system)
-            VALUES (?, ?, ?, 0, 1)
+            INSERT INTO categories (profile_id, name, color, icon, monthly_budget, is_system)
+            VALUES (?, ?, ?, ?, 0, 1)
             """,
-            (cat["name"], cat["color"], cat["icon"]),
+            (profile_id, cat["name"], cat["color"], cat["icon"]),
         )
         name_to_id[cat["name"]] = cur.lastrowid
 
@@ -325,4 +334,71 @@ def seed_if_empty(conn) -> None:
             VALUES (?, ?, ?, 0)
             """,
             (category_id, keyword.strip().lower(), weight),
+        )
+
+
+def ensure_default_profiles(conn) -> None:
+    from datetime import datetime, timezone
+
+    stamp = datetime.now(timezone.utc).isoformat()
+    existing = {
+        row["name"]: row["id"]
+        for row in conn.execute("SELECT id, name FROM profiles").fetchall()
+    }
+
+    # Bancos antigos tinham um único conjunto de dados: eles ficam no perfil Pessoal.
+    legacy_categories = conn.execute("SELECT COUNT(*) AS n FROM categories").fetchone()["n"]
+    if not existing and legacy_categories:
+        conn.execute(
+            """
+            INSERT INTO profiles (name, kind, monthly_budget, is_default, created_at)
+            VALUES ('Pessoal', 'personal', 0, 1, ?)
+            """,
+            (stamp,),
+        )
+        pessoal_id = conn.execute("SELECT id FROM profiles WHERE name = 'Pessoal'").fetchone()["id"]
+        conn.execute("UPDATE categories SET profile_id = ? WHERE profile_id IS NULL OR profile_id = 1", (pessoal_id,))
+        conn.execute("UPDATE expenses SET profile_id = ? WHERE profile_id IS NULL", (pessoal_id,))
+        conn.execute("UPDATE recurring SET profile_id = ? WHERE profile_id IS NULL", (pessoal_id,))
+        existing["Pessoal"] = pessoal_id
+
+    for item in DEFAULT_PROFILES:
+        if item["name"] in existing:
+            continue
+        conn.execute(
+            """
+            INSERT INTO profiles (name, kind, monthly_budget, is_default, created_at)
+            VALUES (?, ?, 0, ?, ?)
+            """,
+            (item["name"], item["kind"], item["is_default"], stamp),
+        )
+
+    budget_row = conn.execute("SELECT value FROM settings WHERE key = 'monthly_budget'").fetchone()
+    if budget_row:
+        pessoal = conn.execute("SELECT id, monthly_budget FROM profiles WHERE name = 'Pessoal'").fetchone()
+        if pessoal and float(pessoal["monthly_budget"] or 0) == 0:
+            try:
+                conn.execute(
+                    "UPDATE profiles SET monthly_budget = ? WHERE id = ?",
+                    (float(budget_row["value"] or 0), pessoal["id"]),
+                )
+            except ValueError:
+                pass
+
+    for row in conn.execute("SELECT id FROM profiles").fetchall():
+        seed_profile(conn, row["id"])
+
+    pessoal = conn.execute("SELECT id FROM profiles WHERE name = 'Pessoal'").fetchone()
+    if pessoal:
+        conn.execute(
+            "UPDATE categories SET profile_id = ? WHERE profile_id IS NULL",
+            (pessoal["id"],),
+        )
+        conn.execute(
+            "UPDATE expenses SET profile_id = ? WHERE profile_id IS NULL",
+            (pessoal["id"],),
+        )
+        conn.execute(
+            "UPDATE recurring SET profile_id = ? WHERE profile_id IS NULL",
+            (pessoal["id"],),
         )

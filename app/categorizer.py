@@ -23,12 +23,12 @@ def tokens(text: str) -> list[str]:
     return [tok for tok in normalize(text).split() if tok and tok not in STOPWORDS and len(tok) > 2]
 
 
-def categorize(conn, description: str) -> dict:
+def categorize(conn, description: str, profile_id: int) -> dict:
     """Return best category suggestion for a description."""
     raw = description or ""
     norm = normalize(raw)
     if not norm:
-        outros = _outros(conn)
+        outros = _outros(conn, profile_id)
         return {
             "category_id": outros["id"] if outros else None,
             "category_name": outros["name"] if outros else "Outros",
@@ -42,7 +42,9 @@ def categorize(conn, description: str) -> dict:
         SELECT r.keyword, r.weight, r.learned, c.id AS category_id, c.name AS category_name
         FROM category_rules r
         JOIN categories c ON c.id = r.category_id
-        """
+        WHERE c.profile_id = ?
+        """,
+        (profile_id,),
     ).fetchall()
 
     best = None
@@ -74,7 +76,7 @@ def categorize(conn, description: str) -> dict:
             "auto": True,
         }
 
-    outros = _outros(conn)
+    outros = _outros(conn, profile_id)
     return {
         "category_id": outros["id"] if outros else None,
         "category_name": outros["name"] if outros else "Outros",
@@ -123,8 +125,14 @@ def _upsert_rule(conn, category_id: int, keyword: str, weight: int, learned: int
     )
 
 
-def _outros(conn):
-    row = conn.execute("SELECT id, name FROM categories WHERE name = 'Outros'").fetchone()
+def _outros(conn, profile_id: int):
+    row = conn.execute(
+        "SELECT id, name FROM categories WHERE profile_id = ? AND name = 'Outros'",
+        (profile_id,),
+    ).fetchone()
     if row:
         return row
-    return conn.execute("SELECT id, name FROM categories ORDER BY id LIMIT 1").fetchone()
+    return conn.execute(
+        "SELECT id, name FROM categories WHERE profile_id = ? ORDER BY id LIMIT 1",
+        (profile_id,),
+    ).fetchone()

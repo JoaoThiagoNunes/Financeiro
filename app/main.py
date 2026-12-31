@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import csv
 import io
-import os
 import uuid
 from calendar import monthrange
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +23,7 @@ from app.auth import (
 )
 from app.categorizer import categorize, learn_from_correction
 from app.db import get_db, init_db, rows_to_list
-from app.seed import seed_if_empty
+from app.seed import ensure_default_profiles, seed_profile
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -87,6 +86,10 @@ class SettingsIn(BaseModel):
     new_password: str | None = None
 
 
+class ProfileIn(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -136,26 +139,55 @@ def is_setup(conn) -> bool:
     return bool(get_setting(conn, "password_hash"))
 
 
-def current_session(conn, request: Request) -> bool:
+def default_profile_id(conn) -> int:
+    row = conn.execute(
+        "SELECT id FROM profiles ORDER BY is_default DESC, id ASC LIMIT 1"
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=500, detail="Nenhum perfil disponível.")
+    return int(row["id"])
+
+
+def session_row(conn, request: Request):
     token = request.cookies.get(COOKIE_NAME)
     if not token:
-        return False
+        return None
     row = conn.execute(
-        "SELECT expires_at FROM sessions WHERE token = ?",
+        "SELECT token, expires_at, active_profile_id FROM sessions WHERE token = ?",
         (token,),
     ).fetchone()
     if not row:
-        return False
+        return None
     try:
         expires = datetime.fromisoformat(row["expires_at"])
     except ValueError:
-        return False
+        return None
     if expires.tzinfo is None:
         expires = expires.replace(tzinfo=timezone.utc)
     if expires < utcnow():
         conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
-        return False
-    return True
+        return None
+    return row
+
+
+def current_session(conn, request: Request) -> bool:
+    return session_row(conn, request) is not None
+
+
+def resolve_profile_id(conn, request: Request) -> int:
+    row = session_row(conn, request)
+    profile_id = row["active_profile_id"] if row else None
+    if profile_id:
+        exists = conn.execute("SELECT id FROM profiles WHERE id = ?", (profile_id,)).fetchone()
+        if exists:
+            return int(profile_id)
+    profile_id = default_profile_id(conn)
+    if row:
+        conn.execute(
+            "UPDATE sessions SET active_profile_id = ? WHERE token = ?",
+            (profile_id, row["token"]),
+        )
+    return profile_id
 
 
 def require_auth(request: Request) -> None:
@@ -164,6 +196,15 @@ def require_auth(request: Request) -> None:
             raise HTTPException(status_code=401, detail="setup_required")
         if not current_session(conn, request):
             raise HTTPException(status_code=401, detail="unauthorized")
+
+
+def require_profile(request: Request) -> int:
+    with get_db() as conn:
+        if not is_setup(conn):
+            raise HTTPException(status_code=401, detail="setup_required")
+        if not current_session(conn, request):
+            raise HTTPException(status_code=401, detail="unauthorized")
+        return resolve_profile_id(conn, request)
 
 
 def expense_query() -> str:
@@ -178,6 +219,17 @@ def serialize_expense(row) -> dict[str, Any]:
     data = dict(row)
     data["auto_categorized"] = bool(data.get("auto_categorized"))
     return data
+
+
+def profile_payload(conn, profile_id: int) -> dict:
+    profile = conn.execute("SELECT * FROM profiles WHERE id = ?", (profile_id,)).fetchone()
+    profiles = rows_to_list(
+        conn.execute("SELECT * FROM profiles ORDER BY is_default DESC, id ASC").fetchall()
+    )
+    return {
+        "profile": dict(profile) if profile else None,
+        "profiles": profiles,
+    }
 
 
 def apply_due_recurring(conn) -> int:
@@ -195,11 +247,12 @@ def apply_due_recurring(conn) -> int:
         conn.execute(
             """
             INSERT INTO expenses (
-                description, amount, date, category_id, payment_method, notes,
+                profile_id, description, amount, date, category_id, payment_method, notes,
                 auto_categorized, recurring_id, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
             """,
             (
+                item["profile_id"],
                 item["description"],
                 item["amount"],
                 launch_date,
@@ -219,11 +272,27 @@ def apply_due_recurring(conn) -> int:
     return created
 
 
+def start_session(conn, response: Response) -> None:
+    token = new_session_token()
+    profile_id = default_profile_id(conn)
+    conn.execute(
+        "INSERT INTO sessions (token, created_at, expires_at, active_profile_id) VALUES (?, ?, ?, ?)",
+        (token, now_iso(), session_expiry(), profile_id),
+    )
+    response.set_cookie(
+        COOKIE_NAME,
+        token,
+        httponly=True,
+        samesite="lax",
+        max_age=60 * 60 * 24 * 30,
+    )
+
+
 @app.on_event("startup")
 def on_startup() -> None:
     init_db()
     with get_db() as conn:
-        seed_if_empty(conn)
+        ensure_default_profiles(conn)
         apply_due_recurring(conn)
 
 
@@ -256,21 +325,16 @@ def auth_setup(payload: SetupIn, response: Response) -> dict:
             raise HTTPException(status_code=400, detail="O sistema já foi configurado.")
         if len(payload.password.strip()) < 4:
             raise HTTPException(status_code=400, detail="A senha precisa ter pelo menos 4 caracteres.")
+        ensure_default_profiles(conn)
         set_setting(conn, "password_hash", hash_password(payload.password.strip()))
         set_setting(conn, "display_name", payload.display_name.strip() or "Minhas finanças")
-        set_setting(conn, "monthly_budget", str(max(payload.monthly_budget, 0)))
-        token = new_session_token()
-        conn.execute(
-            "INSERT INTO sessions (token, created_at, expires_at) VALUES (?, ?, ?)",
-            (token, now_iso(), session_expiry()),
-        )
-    response.set_cookie(
-        COOKIE_NAME,
-        token,
-        httponly=True,
-        samesite="lax",
-        max_age=60 * 60 * 24 * 30,
-    )
+        pessoal = conn.execute("SELECT id FROM profiles WHERE name = 'Pessoal'").fetchone()
+        if pessoal:
+            conn.execute(
+                "UPDATE profiles SET monthly_budget = ? WHERE id = ?",
+                (max(payload.monthly_budget, 0), pessoal["id"]),
+            )
+        start_session(conn, response)
     return {"ok": True}
 
 
@@ -282,18 +346,7 @@ def auth_login(payload: LoginIn, response: Response) -> dict:
             raise HTTPException(status_code=400, detail="setup_required")
         if not verify_password(payload.password, stored):
             raise HTTPException(status_code=401, detail="Senha incorreta.")
-        token = new_session_token()
-        conn.execute(
-            "INSERT INTO sessions (token, created_at, expires_at) VALUES (?, ?, ?)",
-            (token, now_iso(), session_expiry()),
-        )
-    response.set_cookie(
-        COOKIE_NAME,
-        token,
-        httponly=True,
-        samesite="lax",
-        max_age=60 * 60 * 24 * 30,
-    )
+        start_session(conn, response)
     return {"ok": True}
 
 
@@ -307,19 +360,77 @@ def auth_logout(request: Request, response: Response) -> dict:
     return {"ok": True}
 
 
-@app.get("/api/meta")
-def meta(request: Request) -> dict:
+@app.get("/api/profiles")
+def list_profiles(request: Request) -> dict:
+    profile_id = require_profile(request)
+    with get_db() as conn:
+        return profile_payload(conn, profile_id)
+
+
+@app.post("/api/profiles")
+def create_profile(payload: ProfileIn, request: Request) -> dict:
+    require_auth(request)
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Informe o nome do perfil.")
+    with get_db() as conn:
+        exists = conn.execute("SELECT id FROM profiles WHERE lower(name) = lower(?)", (name,)).fetchone()
+        if exists:
+            raise HTTPException(status_code=400, detail="Já existe um perfil com esse nome.")
+        cur = conn.execute(
+            """
+            INSERT INTO profiles (name, kind, monthly_budget, is_default, created_at)
+            VALUES (?, 'custom', 0, 0, ?)
+            """,
+            (name, now_iso()),
+        )
+        seed_profile(conn, cur.lastrowid)
+        token = request.cookies.get(COOKIE_NAME)
+        if token:
+            conn.execute(
+                "UPDATE sessions SET active_profile_id = ? WHERE token = ?",
+                (cur.lastrowid, token),
+            )
+        return profile_payload(conn, cur.lastrowid)
+
+
+@app.post("/api/profiles/{profile_id}/activate")
+def activate_profile(profile_id: int, request: Request) -> dict:
     require_auth(request)
     with get_db() as conn:
+        profile = conn.execute("SELECT id FROM profiles WHERE id = ?", (profile_id,)).fetchone()
+        if not profile:
+            raise HTTPException(status_code=404, detail="Perfil não encontrado.")
+        token = request.cookies.get(COOKIE_NAME)
+        conn.execute(
+            "UPDATE sessions SET active_profile_id = ? WHERE token = ?",
+            (profile_id, token),
+        )
+        return profile_payload(conn, profile_id)
+
+
+@app.get("/api/meta")
+def meta(request: Request) -> dict:
+    profile_id = require_profile(request)
+    with get_db() as conn:
         apply_due_recurring(conn)
+        profile = conn.execute("SELECT * FROM profiles WHERE id = ?", (profile_id,)).fetchone()
         categories = rows_to_list(
-            conn.execute("SELECT * FROM categories ORDER BY name").fetchall()
+            conn.execute(
+                "SELECT * FROM categories WHERE profile_id = ? ORDER BY name",
+                (profile_id,),
+            ).fetchall()
+        )
+        profiles = rows_to_list(
+            conn.execute("SELECT * FROM profiles ORDER BY is_default DESC, id ASC").fetchall()
         )
         return {
             "display_name": get_setting(conn, "display_name", "Minhas finanças"),
-            "monthly_budget": float(get_setting(conn, "monthly_budget", "0") or 0),
+            "monthly_budget": float(profile["monthly_budget"] or 0),
             "payment_methods": PAYMENT_METHODS,
             "categories": categories,
+            "profiles": profiles,
+            "profile": dict(profile),
             "today": date.today().isoformat(),
             "current_month": date.today().strftime("%Y-%m"),
         }
@@ -327,14 +438,14 @@ def meta(request: Request) -> dict:
 
 @app.get("/api/categorize")
 def api_categorize(request: Request, description: str = Query(default="")) -> dict:
-    require_auth(request)
+    profile_id = require_profile(request)
     with get_db() as conn:
-        return categorize(conn, description)
+        return categorize(conn, description, profile_id)
 
 
 @app.get("/api/dashboard")
 def dashboard(request: Request, month: str | None = None) -> dict:
-    require_auth(request)
+    profile_id = require_profile(request)
     month = month or date.today().strftime("%Y-%m")
     start, end = month_bounds(month)
     year, mon = [int(x) for x in month.split("-")]
@@ -344,15 +455,22 @@ def dashboard(request: Request, month: str | None = None) -> dict:
 
     with get_db() as conn:
         apply_due_recurring(conn)
-        monthly_budget = float(get_setting(conn, "monthly_budget", "0") or 0)
+        profile = conn.execute("SELECT * FROM profiles WHERE id = ?", (profile_id,)).fetchone()
+        monthly_budget = float(profile["monthly_budget"] or 0)
 
         total = conn.execute(
-            "SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS n FROM expenses WHERE date BETWEEN ? AND ?",
-            (start, end),
+            """
+            SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS n
+            FROM expenses WHERE profile_id = ? AND date BETWEEN ? AND ?
+            """,
+            (profile_id, start, end),
         ).fetchone()
         prev_total = conn.execute(
-            "SELECT COALESCE(SUM(amount), 0) AS total FROM expenses WHERE date BETWEEN ? AND ?",
-            (prev_start, prev_end),
+            """
+            SELECT COALESCE(SUM(amount), 0) AS total
+            FROM expenses WHERE profile_id = ? AND date BETWEEN ? AND ?
+            """,
+            (profile_id, prev_start, prev_end),
         ).fetchone()["total"]
 
         by_category = rows_to_list(
@@ -363,12 +481,13 @@ def dashboard(request: Request, month: str | None = None) -> dict:
                        COUNT(e.id) AS count
                 FROM categories c
                 LEFT JOIN expenses e
-                  ON e.category_id = c.id AND e.date BETWEEN ? AND ?
+                  ON e.category_id = c.id AND e.profile_id = ? AND e.date BETWEEN ? AND ?
+                WHERE c.profile_id = ?
                 GROUP BY c.id
                 HAVING total > 0
                 ORDER BY total DESC
                 """,
-                (start, end),
+                (profile_id, start, end, profile_id),
             ).fetchall()
         )
 
@@ -377,11 +496,11 @@ def dashboard(request: Request, month: str | None = None) -> dict:
                 """
                 SELECT payment_method, COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count
                 FROM expenses
-                WHERE date BETWEEN ? AND ?
+                WHERE profile_id = ? AND date BETWEEN ? AND ?
                 GROUP BY payment_method
                 ORDER BY total DESC
                 """,
-                (start, end),
+                (profile_id, start, end),
             ).fetchall()
         )
 
@@ -390,11 +509,11 @@ def dashboard(request: Request, month: str | None = None) -> dict:
                 """
                 SELECT date, COALESCE(SUM(amount), 0) AS total
                 FROM expenses
-                WHERE date BETWEEN ? AND ?
+                WHERE profile_id = ? AND date BETWEEN ? AND ?
                 GROUP BY date
                 ORDER BY date
                 """,
-                (start, end),
+                (profile_id, start, end),
             ).fetchall()
         )
 
@@ -404,24 +523,29 @@ def dashboard(request: Request, month: str | None = None) -> dict:
             point = add_months(cursor, -i)
             p_start, p_end = month_bounds(point.strftime("%Y-%m"))
             value = conn.execute(
-                "SELECT COALESCE(SUM(amount), 0) AS total FROM expenses WHERE date BETWEEN ? AND ?",
-                (p_start, p_end),
+                """
+                SELECT COALESCE(SUM(amount), 0) AS total
+                FROM expenses WHERE profile_id = ? AND date BETWEEN ? AND ?
+                """,
+                (profile_id, p_start, p_end),
             ).fetchone()["total"]
             evolution.append({"month": point.strftime("%Y-%m"), "total": value})
 
         recent = [
             serialize_expense(row)
             for row in conn.execute(
-                expense_query() + " WHERE e.date BETWEEN ? AND ? ORDER BY e.date DESC, e.id DESC LIMIT 8",
-                (start, end),
+                expense_query()
+                + " WHERE e.profile_id = ? AND e.date BETWEEN ? AND ? ORDER BY e.date DESC, e.id DESC LIMIT 8",
+                (profile_id, start, end),
             ).fetchall()
         ]
 
         top = [
             serialize_expense(row)
             for row in conn.execute(
-                expense_query() + " WHERE e.date BETWEEN ? AND ? ORDER BY e.amount DESC, e.id DESC LIMIT 5",
-                (start, end),
+                expense_query()
+                + " WHERE e.profile_id = ? AND e.date BETWEEN ? AND ? ORDER BY e.amount DESC, e.id DESC LIMIT 5",
+                (profile_id, start, end),
             ).fetchall()
         ]
 
@@ -456,6 +580,8 @@ def dashboard(request: Request, month: str | None = None) -> dict:
         biggest = by_category[0] if by_category else None
         return {
             "month": month,
+            "profile_id": profile_id,
+            "profile_name": profile["name"],
             "total": total_amount,
             "count": total["n"],
             "previous_total": prev_amount,
@@ -484,9 +610,9 @@ def list_expenses(
     start: str | None = None,
     end: str | None = None,
 ) -> dict:
-    require_auth(request)
-    clauses = ["1=1"]
-    params: list[Any] = []
+    profile_id = require_profile(request)
+    clauses = ["e.profile_id = ?"]
+    params: list[Any] = [profile_id]
     if month:
         m_start, m_end = month_bounds(month)
         clauses.append("e.date BETWEEN ? AND ?")
@@ -521,7 +647,7 @@ def list_expenses(
 
 @app.post("/api/expenses")
 def create_expense(payload: ExpenseIn, request: Request) -> dict:
-    require_auth(request)
+    profile_id = require_profile(request)
     launch_date = parse_iso_date(payload.date)
     description = payload.description.strip()
     if not description:
@@ -529,8 +655,15 @@ def create_expense(payload: ExpenseIn, request: Request) -> dict:
     method = payload.payment_method if payload.payment_method in PAYMENT_METHODS else "PIX"
 
     with get_db() as conn:
-        suggestion = categorize(conn, description)
+        suggestion = categorize(conn, description, profile_id)
         category_id = payload.category_id or suggestion["category_id"]
+        if category_id:
+            owned = conn.execute(
+                "SELECT id FROM categories WHERE id = ? AND profile_id = ?",
+                (category_id, profile_id),
+            ).fetchone()
+            if not owned:
+                raise HTTPException(status_code=400, detail="Categoria inválida para este perfil.")
         auto = payload.category_id is None or payload.category_id == suggestion["category_id"]
         if payload.category_id and payload.category_id != suggestion["category_id"] and payload.learn:
             learn_from_correction(conn, description, payload.category_id)
@@ -552,12 +685,13 @@ def create_expense(payload: ExpenseIn, request: Request) -> dict:
             cur = conn.execute(
                 """
                 INSERT INTO expenses (
-                    description, amount, date, category_id, payment_method, notes,
+                    profile_id, description, amount, date, category_id, payment_method, notes,
                     auto_categorized, installment_group, installment_index, installment_total,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    profile_id,
                     label,
                     amount,
                     parcel_date,
@@ -583,16 +717,19 @@ def create_expense(payload: ExpenseIn, request: Request) -> dict:
 
 @app.put("/api/expenses/{expense_id}")
 def update_expense(expense_id: int, payload: ExpenseIn, request: Request) -> dict:
-    require_auth(request)
+    profile_id = require_profile(request)
     launch_date = parse_iso_date(payload.date)
     description = payload.description.strip()
     method = payload.payment_method if payload.payment_method in PAYMENT_METHODS else "PIX"
 
     with get_db() as conn:
-        current = conn.execute("SELECT * FROM expenses WHERE id = ?", (expense_id,)).fetchone()
+        current = conn.execute(
+            "SELECT * FROM expenses WHERE id = ? AND profile_id = ?",
+            (expense_id, profile_id),
+        ).fetchone()
         if not current:
             raise HTTPException(status_code=404, detail="Despesa não encontrada.")
-        suggestion = categorize(conn, description)
+        suggestion = categorize(conn, description, profile_id)
         category_id = payload.category_id or suggestion["category_id"]
         auto = category_id == suggestion["category_id"]
         if payload.learn and category_id:
@@ -602,7 +739,7 @@ def update_expense(expense_id: int, payload: ExpenseIn, request: Request) -> dic
             UPDATE expenses
             SET description = ?, amount = ?, date = ?, category_id = ?, payment_method = ?,
                 notes = ?, auto_categorized = ?, updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND profile_id = ?
             """,
             (
                 description,
@@ -614,6 +751,7 @@ def update_expense(expense_id: int, payload: ExpenseIn, request: Request) -> dic
                 1 if auto else 0,
                 now_iso(),
                 expense_id,
+                profile_id,
             ),
         )
         row = conn.execute(expense_query() + " WHERE e.id = ?", (expense_id,)).fetchone()
@@ -622,39 +760,56 @@ def update_expense(expense_id: int, payload: ExpenseIn, request: Request) -> dic
 
 @app.delete("/api/expenses/{expense_id}")
 def delete_expense(expense_id: int, request: Request, group: bool = False) -> dict:
-    require_auth(request)
+    profile_id = require_profile(request)
     with get_db() as conn:
-        current = conn.execute("SELECT * FROM expenses WHERE id = ?", (expense_id,)).fetchone()
+        current = conn.execute(
+            "SELECT * FROM expenses WHERE id = ? AND profile_id = ?",
+            (expense_id, profile_id),
+        ).fetchone()
         if not current:
             raise HTTPException(status_code=404, detail="Despesa não encontrada.")
         if group and current["installment_group"]:
             conn.execute(
-                "DELETE FROM expenses WHERE installment_group = ?",
-                (current["installment_group"],),
+                "DELETE FROM expenses WHERE installment_group = ? AND profile_id = ?",
+                (current["installment_group"], profile_id),
             )
         else:
-            conn.execute("DELETE FROM expenses WHERE id = ?", (expense_id,))
+            conn.execute(
+                "DELETE FROM expenses WHERE id = ? AND profile_id = ?",
+                (expense_id, profile_id),
+            )
         return {"ok": True}
 
 
 @app.get("/api/categories")
 def list_categories(request: Request) -> list[dict]:
-    require_auth(request)
+    profile_id = require_profile(request)
     with get_db() as conn:
-        return rows_to_list(conn.execute("SELECT * FROM categories ORDER BY name").fetchall())
+        return rows_to_list(
+            conn.execute(
+                "SELECT * FROM categories WHERE profile_id = ? ORDER BY name",
+                (profile_id,),
+            ).fetchall()
+        )
 
 
 @app.post("/api/categories")
 def create_category(payload: CategoryIn, request: Request) -> dict:
-    require_auth(request)
+    profile_id = require_profile(request)
     with get_db() as conn:
         try:
             cur = conn.execute(
                 """
-                INSERT INTO categories (name, color, icon, monthly_budget, is_system)
-                VALUES (?, ?, ?, ?, 0)
+                INSERT INTO categories (profile_id, name, color, icon, monthly_budget, is_system)
+                VALUES (?, ?, ?, ?, ?, 0)
                 """,
-                (payload.name.strip(), payload.color, payload.icon, max(payload.monthly_budget, 0)),
+                (
+                    profile_id,
+                    payload.name.strip(),
+                    payload.color,
+                    payload.icon,
+                    max(payload.monthly_budget, 0),
+                ),
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail="Já existe uma categoria com esse nome.") from exc
@@ -664,9 +819,12 @@ def create_category(payload: CategoryIn, request: Request) -> dict:
 
 @app.put("/api/categories/{category_id}")
 def update_category(category_id: int, payload: CategoryIn, request: Request) -> dict:
-    require_auth(request)
+    profile_id = require_profile(request)
     with get_db() as conn:
-        current = conn.execute("SELECT * FROM categories WHERE id = ?", (category_id,)).fetchone()
+        current = conn.execute(
+            "SELECT * FROM categories WHERE id = ? AND profile_id = ?",
+            (category_id, profile_id),
+        ).fetchone()
         if not current:
             raise HTTPException(status_code=404, detail="Categoria não encontrada.")
         try:
@@ -674,7 +832,7 @@ def update_category(category_id: int, payload: CategoryIn, request: Request) -> 
                 """
                 UPDATE categories
                 SET name = ?, color = ?, icon = ?, monthly_budget = ?
-                WHERE id = ?
+                WHERE id = ? AND profile_id = ?
                 """,
                 (
                     payload.name.strip(),
@@ -682,6 +840,7 @@ def update_category(category_id: int, payload: CategoryIn, request: Request) -> 
                     payload.icon,
                     max(payload.monthly_budget, 0),
                     category_id,
+                    profile_id,
                 ),
             )
         except Exception as exc:
@@ -692,30 +851,39 @@ def update_category(category_id: int, payload: CategoryIn, request: Request) -> 
 
 @app.delete("/api/categories/{category_id}")
 def delete_category(category_id: int, request: Request) -> dict:
-    require_auth(request)
+    profile_id = require_profile(request)
     with get_db() as conn:
-        current = conn.execute("SELECT * FROM categories WHERE id = ?", (category_id,)).fetchone()
+        current = conn.execute(
+            "SELECT * FROM categories WHERE id = ? AND profile_id = ?",
+            (category_id, profile_id),
+        ).fetchone()
         if not current:
             raise HTTPException(status_code=404, detail="Categoria não encontrada.")
         if current["name"] == "Outros":
             raise HTTPException(status_code=400, detail="A categoria Outros não pode ser removida.")
-        outros = conn.execute("SELECT id FROM categories WHERE name = 'Outros'").fetchone()
+        outros = conn.execute(
+            "SELECT id FROM categories WHERE profile_id = ? AND name = 'Outros'",
+            (profile_id,),
+        ).fetchone()
         if outros:
             conn.execute(
-                "UPDATE expenses SET category_id = ? WHERE category_id = ?",
-                (outros["id"], category_id),
+                "UPDATE expenses SET category_id = ? WHERE category_id = ? AND profile_id = ?",
+                (outros["id"], category_id, profile_id),
             )
             conn.execute(
-                "UPDATE recurring SET category_id = ? WHERE category_id = ?",
-                (outros["id"], category_id),
+                "UPDATE recurring SET category_id = ? WHERE category_id = ? AND profile_id = ?",
+                (outros["id"], category_id, profile_id),
             )
-        conn.execute("DELETE FROM categories WHERE id = ?", (category_id,))
+        conn.execute(
+            "DELETE FROM categories WHERE id = ? AND profile_id = ?",
+            (category_id, profile_id),
+        )
         return {"ok": True}
 
 
 @app.get("/api/rules")
 def list_rules(request: Request, category_id: int | None = None) -> list[dict]:
-    require_auth(request)
+    profile_id = require_profile(request)
     with get_db() as conn:
         if category_id:
             rows = conn.execute(
@@ -723,10 +891,10 @@ def list_rules(request: Request, category_id: int | None = None) -> list[dict]:
                 SELECT r.*, c.name AS category_name
                 FROM category_rules r
                 JOIN categories c ON c.id = r.category_id
-                WHERE r.category_id = ?
+                WHERE r.category_id = ? AND c.profile_id = ?
                 ORDER BY r.learned DESC, r.weight DESC, r.keyword
                 """,
-                (category_id,),
+                (category_id, profile_id),
             ).fetchall()
         else:
             rows = conn.execute(
@@ -734,18 +902,23 @@ def list_rules(request: Request, category_id: int | None = None) -> list[dict]:
                 SELECT r.*, c.name AS category_name
                 FROM category_rules r
                 JOIN categories c ON c.id = r.category_id
+                WHERE c.profile_id = ?
                 ORDER BY c.name, r.learned DESC, r.keyword
-                """
+                """,
+                (profile_id,),
             ).fetchall()
         return rows_to_list(rows)
 
 
 @app.post("/api/rules")
 def create_rule(payload: RuleIn, request: Request) -> dict:
-    require_auth(request)
+    profile_id = require_profile(request)
     keyword = payload.keyword.strip().lower()
     with get_db() as conn:
-        category = conn.execute("SELECT id FROM categories WHERE id = ?", (payload.category_id,)).fetchone()
+        category = conn.execute(
+            "SELECT id FROM categories WHERE id = ? AND profile_id = ?",
+            (payload.category_id, profile_id),
+        ).fetchone()
         if not category:
             raise HTTPException(status_code=404, detail="Categoria não encontrada.")
         try:
@@ -764,15 +937,24 @@ def create_rule(payload: RuleIn, request: Request) -> dict:
 
 @app.delete("/api/rules/{rule_id}")
 def delete_rule(rule_id: int, request: Request) -> dict:
-    require_auth(request)
+    profile_id = require_profile(request)
     with get_db() as conn:
-        conn.execute("DELETE FROM category_rules WHERE id = ?", (rule_id,))
+        row = conn.execute(
+            """
+            SELECT r.id FROM category_rules r
+            JOIN categories c ON c.id = r.category_id
+            WHERE r.id = ? AND c.profile_id = ?
+            """,
+            (rule_id, profile_id),
+        ).fetchone()
+        if row:
+            conn.execute("DELETE FROM category_rules WHERE id = ?", (rule_id,))
         return {"ok": True}
 
 
 @app.get("/api/recurring")
 def list_recurring(request: Request) -> list[dict]:
-    require_auth(request)
+    profile_id = require_profile(request)
     with get_db() as conn:
         apply_due_recurring(conn)
         rows = conn.execute(
@@ -780,29 +962,32 @@ def list_recurring(request: Request) -> list[dict]:
             SELECT r.*, c.name AS category_name, c.color AS category_color, c.icon AS category_icon
             FROM recurring r
             LEFT JOIN categories c ON c.id = r.category_id
+            WHERE r.profile_id = ?
             ORDER BY r.active DESC, r.day_of_month, r.description
-            """
+            """,
+            (profile_id,),
         ).fetchall()
         return rows_to_list(rows)
 
 
 @app.post("/api/recurring")
 def create_recurring(payload: RecurringIn, request: Request) -> dict:
-    require_auth(request)
+    profile_id = require_profile(request)
     with get_db() as conn:
         category_id = payload.category_id
         if not category_id:
-            category_id = categorize(conn, payload.description)["category_id"]
+            category_id = categorize(conn, payload.description, profile_id)["category_id"]
         elif payload.description:
             learn_from_correction(conn, payload.description, category_id)
         cur = conn.execute(
             """
             INSERT INTO recurring (
-                description, amount, category_id, payment_method, day_of_month,
+                profile_id, description, amount, category_id, payment_method, day_of_month,
                 notes, active, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                profile_id,
                 payload.description.strip(),
                 payload.amount,
                 category_id,
@@ -820,9 +1005,12 @@ def create_recurring(payload: RecurringIn, request: Request) -> dict:
 
 @app.put("/api/recurring/{recurring_id}")
 def update_recurring(recurring_id: int, payload: RecurringIn, request: Request) -> dict:
-    require_auth(request)
+    profile_id = require_profile(request)
     with get_db() as conn:
-        current = conn.execute("SELECT * FROM recurring WHERE id = ?", (recurring_id,)).fetchone()
+        current = conn.execute(
+            "SELECT * FROM recurring WHERE id = ? AND profile_id = ?",
+            (recurring_id, profile_id),
+        ).fetchone()
         if not current:
             raise HTTPException(status_code=404, detail="Recorrência não encontrada.")
         conn.execute(
@@ -830,7 +1018,7 @@ def update_recurring(recurring_id: int, payload: RecurringIn, request: Request) 
             UPDATE recurring
             SET description = ?, amount = ?, category_id = ?, payment_method = ?,
                 day_of_month = ?, notes = ?, active = ?
-            WHERE id = ?
+            WHERE id = ? AND profile_id = ?
             """,
             (
                 payload.description.strip(),
@@ -841,6 +1029,7 @@ def update_recurring(recurring_id: int, payload: RecurringIn, request: Request) 
                 payload.notes.strip(),
                 1 if payload.active else 0,
                 recurring_id,
+                profile_id,
             ),
         )
         row = conn.execute("SELECT * FROM recurring WHERE id = ?", (recurring_id,)).fetchone()
@@ -849,15 +1038,18 @@ def update_recurring(recurring_id: int, payload: RecurringIn, request: Request) 
 
 @app.delete("/api/recurring/{recurring_id}")
 def delete_recurring(recurring_id: int, request: Request) -> dict:
-    require_auth(request)
+    profile_id = require_profile(request)
     with get_db() as conn:
-        conn.execute("DELETE FROM recurring WHERE id = ?", (recurring_id,))
+        conn.execute(
+            "DELETE FROM recurring WHERE id = ? AND profile_id = ?",
+            (recurring_id, profile_id),
+        )
         return {"ok": True}
 
 
 @app.post("/api/recurring/apply")
 def apply_recurring(request: Request) -> dict:
-    require_auth(request)
+    require_profile(request)
     with get_db() as conn:
         created = apply_due_recurring(conn)
         return {"created": created}
@@ -865,12 +1057,15 @@ def apply_recurring(request: Request) -> dict:
 
 @app.put("/api/settings")
 def update_settings(payload: SettingsIn, request: Request) -> dict:
-    require_auth(request)
+    profile_id = require_profile(request)
     with get_db() as conn:
         if payload.display_name is not None:
             set_setting(conn, "display_name", payload.display_name.strip() or "Minhas finanças")
         if payload.monthly_budget is not None:
-            set_setting(conn, "monthly_budget", str(max(payload.monthly_budget, 0)))
+            conn.execute(
+                "UPDATE profiles SET monthly_budget = ? WHERE id = ?",
+                (max(payload.monthly_budget, 0), profile_id),
+            )
         if payload.new_password:
             stored = get_setting(conn, "password_hash")
             if not payload.current_password or not stored or not verify_password(payload.current_password, stored):
@@ -878,22 +1073,25 @@ def update_settings(payload: SettingsIn, request: Request) -> dict:
             if len(payload.new_password.strip()) < 4:
                 raise HTTPException(status_code=400, detail="A nova senha precisa ter pelo menos 4 caracteres.")
             set_setting(conn, "password_hash", hash_password(payload.new_password.strip()))
+        profile = conn.execute("SELECT * FROM profiles WHERE id = ?", (profile_id,)).fetchone()
         return {
             "display_name": get_setting(conn, "display_name", "Minhas finanças"),
-            "monthly_budget": float(get_setting(conn, "monthly_budget", "0") or 0),
+            "monthly_budget": float(profile["monthly_budget"] or 0),
+            "profile": dict(profile),
         }
 
 
 @app.get("/api/export.csv")
 def export_csv(request: Request, month: str | None = None):
-    require_auth(request)
-    clauses = ["1=1"]
-    params: list[Any] = []
+    profile_id = require_profile(request)
+    clauses = ["e.profile_id = ?"]
+    params: list[Any] = [profile_id]
     if month:
         start, end = month_bounds(month)
         clauses.append("e.date BETWEEN ? AND ?")
         params.extend([start, end])
     with get_db() as conn:
+        profile = conn.execute("SELECT name FROM profiles WHERE id = ?", (profile_id,)).fetchone()
         rows = conn.execute(
             expense_query() + f" WHERE {' AND '.join(clauses)} ORDER BY e.date, e.id",
             params,
@@ -914,7 +1112,8 @@ def export_csv(request: Request, month: str | None = None):
             ]
         )
     buffer.seek(0)
-    filename = f"despesas-{month or 'todas'}.csv"
+    slug = (profile["name"] if profile else "perfil").lower().replace(" ", "-")
+    filename = f"despesas-{slug}-{month or 'todas'}.csv"
     return StreamingResponse(
         iter([buffer.getvalue()]),
         media_type="text/csv",

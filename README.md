@@ -10,8 +10,9 @@ Sistema local para organizar despesas pessoais. Roda em uma VM Ubuntu Server no 
 - Mostra dashboard com totais, comparação com o mês anterior, média diária, gráficos e alertas de orçamento
 - Mantém histórico com busca, filtros, edição, exclusão e exportação CSV
 - Controla orçamentos por categoria e contas recorrentes (aluguel, internet, assinaturas)
+- Separa os dados por perfil, com as abas **Pessoal** e **Empresa**, e permite criar outros perfis
 
-Menu: **Dashboard**, **Lançar despesa**, **Histórico**, **Categorias**, **Orçamentos**, **Recorrentes** e **Configurações**.
+Menu: **Dashboard**, **Lançar despesa**, **Histórico**, **Categorias**, **Orçamentos**, **Recorrentes** e **Configurações**. As abas no topo alternam o perfil ativo.
 
 ## Requisitos da VM
 
